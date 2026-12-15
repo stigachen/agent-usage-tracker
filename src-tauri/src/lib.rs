@@ -394,15 +394,7 @@ fn create_panel_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         .iter()
         .find(|w| w.label == "main")
         .expect("main window config");
-    let builder = tauri::WebviewWindowBuilder::from_config(app, config)?;
-    #[cfg(target_os = "macos")]
-    let builder = {
-        let handle = app.clone();
-        builder.on_web_content_process_terminate(move |_| {
-            handle_webview_terminated(handle.clone());
-        })
-    };
-    let win = builder.build()?;
+    let win = tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
     #[cfg(target_os = "macos")]
     {
         use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
@@ -715,7 +707,15 @@ pub fn run() {
         billing_ops: Default::default(),
     }) };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        if webview.label() == "main" {
+            handle_webview_terminated(webview.app_handle().clone());
+        }
+    });
+
+    builder
         // Register first so launching from Start or a shortcut reuses this process.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_panel(app)))
         .plugin(tauri_plugin_opener::init())
