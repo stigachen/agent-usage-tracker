@@ -60,13 +60,45 @@
     const syncLanguage = () => { refreshLanguage().catch((error) => console.error("Could not load language settings", error)); };
     syncLanguage();
     window.addEventListener("languagechange", syncLanguage);
+    let gotUpdate = false;
     invoke<UsageSnapshot[]>("get_snapshots").then((s) => {
-      snaps = s;
-      loaded = s.length > 0;
+      if (!gotUpdate && s.length > 0) {
+        snaps = s;
+        loaded = true;
+      }
     });
+    let ackFrame = 0;
+    let pendingSeq: number | null = null;
+    let hasPendingAck = false;
+    const flushAck = () => {
+      if (!hasPendingAck) return;
+      hasPendingAck = false;
+      if (ackFrame) {
+        cancelAnimationFrame(ackFrame);
+        ackFrame = 0;
+      }
+      if (mainEl && mainEl.childElementCount > 0) {
+        invoke("ack_panel_shown", { seq: pendingSeq }).catch(() => {});
+      }
+    };
+    const ackPanel = (seq?: number) => {
+      pendingSeq = seq ?? null;
+      hasPendingAck = true;
+      if (document.hidden) {
+        flushAck();
+        return;
+      }
+      void mainEl?.offsetHeight;
+      if (ackFrame) cancelAnimationFrame(ackFrame);
+      ackFrame = requestAnimationFrame(() => {
+        ackFrame = 0;
+        flushAck();
+      });
+    };
     let timer: ReturnType<typeof setInterval> | undefined;
     const tick = () => (now = Date.now());
     const onVis = () => {
+      if (document.hidden) flushAck();
       clearInterval(timer);
       if (!document.hidden) {
         tick();
@@ -84,16 +116,18 @@
     fitToMonitor();
     const un = [
       listen<UsageSnapshot[]>("usage-updated", (e) => {
+        gotUpdate = true;
         snaps = e.payload;
         loaded = true;
         refreshing = false;
         now = Date.now();
       }),
-      listen("panel-shown", () => {
+      listen<number>("panel-shown", (e) => {
         syncLanguage();
         refreshing = true;
         showSettings = false;
         fitToMonitor();
+        ackPanel(typeof e.payload === "number" ? e.payload : undefined);
       }),
       win.onScaleChanged(fitToMonitor),
     ];
@@ -103,7 +137,9 @@
       win.setSize(new LogicalSize(360, h));
     });
     ro.observe(mainEl);
+    ackPanel();
     return () => {
+      if (ackFrame) cancelAnimationFrame(ackFrame);
       ro.disconnect();
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
