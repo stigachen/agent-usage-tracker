@@ -5,6 +5,7 @@ mod store;
 use localization::{Language, LanguageSettings, Locale};
 use providers::{DeviceCode, Provider, UsageSnapshot};
 use store::{AccountRef, Store, TrayDisplay};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{
@@ -34,6 +35,60 @@ fn update_tray_menu(app: &AppHandle, locale: Locale) {
 /// When the panel was last hidden by losing focus. Clicking the tray icon blurs the
 /// panel before the click event arrives, so without this the click would reopen it.
 static LAST_BLUR_HIDE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Tracks whether the panel WebView is alive and rendering across background suspension.
+/// macOS may reclaim hidden `WKWebView` WebContent processes (at login or after idle/sleep),
+/// leaving an empty vibrancy shell unless we discard and recreate the window.
+struct PanelHealth {
+    open_seq: AtomicU64,
+    ready: AtomicBool,
+    terminated: AtomicBool,
+    rebuilding: AtomicBool,
+}
+
+impl PanelHealth {
+    const fn new() -> Self {
+        Self {
+            open_seq: AtomicU64::new(0),
+            ready: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            rebuilding: AtomicBool::new(false),
+        }
+    }
+
+    fn begin_open(&self) -> u64 {
+        self.ready.store(false, Ordering::SeqCst);
+        self.open_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn ack(&self, seq: Option<u64>) {
+        let current = self.open_seq.load(Ordering::SeqCst);
+        if current != 0 && seq.is_none_or(|s| s == current) {
+            self.ready.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn timed_out(&self, seq: u64) -> bool {
+        self.open_seq.load(Ordering::SeqCst) == seq && !self.ready.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn mark_terminated(&self) {
+        self.terminated.store(true, Ordering::SeqCst);
+        self.ready.store(false, Ordering::SeqCst);
+    }
+
+    fn take_terminated(&self) -> bool {
+        self.terminated.swap(false, Ordering::SeqCst)
+    }
+
+    fn is_rebuilding(&self) -> bool {
+        self.rebuilding.load(Ordering::SeqCst)
+    }
+}
+
+static PANEL_HEALTH: PanelHealth = PanelHealth::new();
 
 struct AppState {
     http: reqwest::Client,
@@ -331,17 +386,122 @@ fn position_panel(win: &tauri::Window) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show_panel(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else { return };
+fn create_panel_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .expect("main window config");
+    let win = tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+        let _ = apply_vibrancy(
+            &win,
+            NSVisualEffectMaterial::Popover,
+            Some(NSVisualEffectState::Active),
+            Some(14.0),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    set_panel_background(&win, win.theme().unwrap_or(tauri::Theme::Light));
+    Ok(win)
+}
+
+fn destroy_panel_window(win: &tauri::WebviewWindow) {
+    PANEL_HEALTH.rebuilding.store(true, Ordering::SeqCst);
+    let _ = win.destroy();
+    PANEL_HEALTH.rebuilding.store(false, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn handle_webview_terminated(app: AppHandle) {
+    PANEL_HEALTH.mark_terminated();
+    // Defer destruction off the WKNavigationDelegate callback stack.
+    tauri::async_runtime::spawn(async move {
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !PANEL_HEALTH.take_terminated() {
+                return;
+            }
+            if let Some(win) = app_for_main.get_webview_window("main") {
+                let was_visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
+                destroy_panel_window(&win);
+                if was_visible {
+                    show_panel_on_main_thread(&app_for_main, false);
+                }
+            }
+        });
+    });
+}
+
+fn show_panel_on_main_thread(app: &AppHandle, allow_watchdog_retry: bool) {
+    let seq = PANEL_HEALTH.begin_open();
+    if PANEL_HEALTH.take_terminated() {
+        if let Some(dead) = app.get_webview_window("main") {
+            destroy_panel_window(&dead);
+        }
+    }
+    let (win, created) = match app.get_webview_window("main") {
+        Some(win) => (win, false),
+        None => match create_panel_window(app) {
+            Ok(win) => (win, true),
+            Err(_) => return,
+        },
+    };
     // show() preserves the minimized state, and Windows won't focus a minimized window.
     let _ = win.unminimize();
     let _ = position_panel(&win.as_ref().window());
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit("panel-shown", ());
+    let _ = app.emit("panel-shown", seq);
     if let Some(state) = app.try_state::<Shared>() {
         state.wake.notify_one();
     }
+    #[cfg(target_os = "macos")]
+    if allow_watchdog_retry {
+        let timeout = if created {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(500)
+        };
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            if !PANEL_HEALTH.timed_out(seq) {
+                return;
+            }
+            let app_for_main = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if !PANEL_HEALTH.timed_out(seq) {
+                    return;
+                }
+                let Some(win) = app_for_main.get_webview_window("main") else { return };
+                let still_visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
+                if still_visible {
+                    destroy_panel_window(&win);
+                    show_panel_on_main_thread(&app_for_main, false);
+                } else if !created {
+                    // A warm window failed to acknowledge before hiding; discard it so the next open starts clean.
+                    destroy_panel_window(&win);
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (created, allow_watchdog_retry);
+}
+
+fn show_panel(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || show_panel_on_main_thread(&handle, true));
+    }
+    #[cfg(not(target_os = "macos"))]
+    show_panel_on_main_thread(app, false);
 }
 
 #[cfg(target_os = "windows")]
@@ -356,12 +516,17 @@ fn set_panel_background(win: &tauri::WebviewWindow, theme: tauri::Theme) {
 }
 
 fn toggle_panel(app: &AppHandle) {
-    let Some(win) = app.get_webview_window("main") else { return };
     let just_hidden = LAST_BLUR_HIDE
         .lock()
         .unwrap()
         .take()
         .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+    let Some(win) = app.get_webview_window("main") else {
+        if !just_hidden {
+            show_panel(app);
+        }
+        return;
+    };
     if win.is_minimized().unwrap_or(false) {
         show_panel(app);
     } else if win.is_visible().unwrap_or(false) {
@@ -369,6 +534,11 @@ fn toggle_panel(app: &AppHandle) {
     } else if !just_hidden {
         show_panel(app);
     }
+}
+
+#[tauri::command]
+fn ack_panel_shown(seq: Option<u64>) {
+    PANEL_HEALTH.ack(seq);
 }
 
 #[tauri::command]
@@ -537,7 +707,15 @@ pub fn run() {
         billing_ops: Default::default(),
     }) };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        if webview.label() == "main" {
+            handle_webview_terminated(webview.app_handle().clone());
+        }
+    });
+
+    builder
         // Register first so launching from Start or a shortcut reuses this process.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_panel(app)))
         .plugin(tauri_plugin_opener::init())
@@ -547,6 +725,7 @@ pub fn run() {
             None,
         ))
         .invoke_handler(tauri::generate_handler![
+            ack_panel_shown,
             get_snapshots,
             refresh,
             start_login,
@@ -572,19 +751,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let win = app.get_webview_window("main").unwrap();
-            #[cfg(target_os = "macos")]
-            {
-                use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-                let _ = apply_vibrancy(
-                    &win,
-                    NSVisualEffectMaterial::Popover,
-                    Some(NSVisualEffectState::Active),
-                    Some(14.0),
-                );
-            }
-            #[cfg(target_os = "windows")]
-            set_panel_background(&win, win.theme().unwrap_or(tauri::Theme::Light));
+            // Windows pre-creates WebView2 on startup; macOS creates WKWebView lazily on
+            // first tray open so login autostart neither spawns nor loses a hidden renderer.
+            #[cfg(not(target_os = "macos"))]
+            create_panel_window(app.handle())?;
 
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("Agent Usage")
@@ -661,8 +831,10 @@ pub fn run() {
         .on_window_event(|win, event| {
             match event {
                 WindowEvent::Focused(false) => {
-                    *LAST_BLUR_HIDE.lock().unwrap() = Some(std::time::Instant::now());
-                    let _ = win.hide();
+                    if !PANEL_HEALTH.is_rebuilding() {
+                        *LAST_BLUR_HIDE.lock().unwrap() = Some(std::time::Instant::now());
+                        let _ = win.hide();
+                    }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
@@ -681,8 +853,14 @@ pub fn run() {
                 _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Keep the tray app alive when no panel window exists yet or a dead one is destroyed.
+            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -843,5 +1021,40 @@ mod tests {
         for url in ["file:///C:/Windows/system32/cmd.exe", "javascript:alert(1)", "cmd /C start", "ms-settings:privacy", ""] {
             assert!(web_url(url).is_err(), "accepted {url}");
         }
+    }
+
+    #[test]
+    fn panel_health_tracks_cold_mount_warm_ping_and_stale_acks() {
+        let health = PanelHealth::new();
+        // Pre-open mount (e.g. Windows startup) doesn't pre-satisfy a future open.
+        health.ack(None);
+        let first = health.begin_open();
+        assert!(health.timed_out(first));
+
+        // Cold mount acknowledges the active open without needing the event payload.
+        health.ack(None);
+        assert!(!health.timed_out(first));
+
+        // A later warm open resets readiness and rejects stale sequence numbers.
+        let second = health.begin_open();
+        assert!(!health.timed_out(first));
+        assert!(health.timed_out(second));
+        health.ack(Some(first));
+        assert!(health.timed_out(second));
+        health.ack(Some(second));
+        assert!(!health.timed_out(second));
+    }
+
+    #[test]
+    fn panel_health_clears_readiness_on_renderer_termination() {
+        let health = PanelHealth::new();
+        let seq = health.begin_open();
+        health.ack(Some(seq));
+        assert!(!health.take_terminated());
+
+        health.mark_terminated();
+        assert!(health.timed_out(seq));
+        assert!(health.take_terminated());
+        assert!(!health.take_terminated());
     }
 }
