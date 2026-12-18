@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
@@ -198,7 +199,13 @@ pub trait Provider: Send + Sync {
 }
 
 pub fn registry() -> Vec<Box<dyn Provider>> {
-    vec![Box::new(copilot::Copilot), Box::new(codex::Codex), Box::new(grok::Grok::default()), Box::new(claude::Claude)]
+    vec![
+        Box::new(copilot::Copilot),
+        Box::new(codex::Codex),
+        Box::new(grok::Grok::default()),
+        Box::new(antigravity::Antigravity),
+        Box::new(claude::Claude),
+    ]
 }
 
 #[cfg(test)]

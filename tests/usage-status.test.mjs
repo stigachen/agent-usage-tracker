@@ -45,7 +45,7 @@ test("read failures stay visible without an account ID while absent logins stay 
 });
 
 test("other providers keep their existing status and grouping behavior", () => {
-  for (const providerId of ["codex", "copilot", "claude"]) {
+  for (const providerId of ["codex", "copilot", "claude", "antigravity"]) {
     const other = snapshot({ providerId, needsAuth: true, error: "failed" });
     assert.equal(grokStatus(other), null);
     assert.equal(hasGrokProblem(other), false);
