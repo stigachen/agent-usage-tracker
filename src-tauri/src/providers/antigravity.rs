@@ -488,6 +488,10 @@ fn parse_usage_json(stdout: &str) -> Result<Vec<UsageWindow>, String> {
     Ok(windows)
 }
 
+fn cached_oauth_usage(cached: &[UsageSnapshot], account: &str) -> Option<UsageSnapshot> {
+    super::cached_account(cached, account).filter(|s| s.note.as_deref() != Some(API_KEY_NOTE))
+}
+
 impl Antigravity {
     fn invalid_custom_bin_snapshot(&self) -> UsageSnapshot {
         let mut snap = UsageSnapshot::empty(self, None);
@@ -542,10 +546,8 @@ impl Antigravity {
             snap.note = Some(API_KEY_NOTE.into());
             return Some(snap);
         }
-        if let Some(previous) = super::cached_account(cached, &account) {
-            if previous.note.as_deref() != Some(API_KEY_NOTE) {
-                return Some(previous);
-            }
+        if let Some(previous) = cached_oauth_usage(cached, &account) {
+            return Some(previous);
         }
 
         let usage_out = match run_cli(bin, &["usage", "--json"], Duration::from_secs(15)).await {
@@ -646,6 +648,15 @@ impl Provider for Antigravity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_never_reuses_an_api_key_note_or_another_accounts_usage() {
+        let mut cached = [UsageSnapshot::empty(&Antigravity, Some("alice"))];
+        assert!(cached_oauth_usage(&cached, "alice").is_some());
+        assert!(cached_oauth_usage(&cached, "bob").is_none());
+        cached[0].note = Some(API_KEY_NOTE.into());
+        assert!(cached_oauth_usage(&cached, "alice").is_none());
+    }
 
     #[test]
     fn parses_real_agy_usage_json_and_orders_short_window_before_weekly() {

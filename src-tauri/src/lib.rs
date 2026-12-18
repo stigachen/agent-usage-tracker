@@ -95,9 +95,7 @@ struct AppState {
     providers: Vec<Box<dyn Provider>>,
     snapshots: RwLock<Vec<UsageSnapshot>>,
     store: RwLock<Store>,
-    wake: Notify,
-    panel_opened: Notify,
-    catch_up: Notify,
+    refreshes: RefreshQueue,
     active_provider: std::sync::Mutex<Option<String>>,
     /// Bumped on every billing token change per account, so a slow save can't undo a later remove.
     billing_ops: std::sync::Mutex<std::collections::HashMap<String, u64>>,
@@ -115,9 +113,7 @@ impl AppState {
             providers,
             snapshots: RwLock::new(vec![]),
             store: RwLock::new(store),
-            wake: Notify::new(),
-            panel_opened: Notify::new(),
-            catch_up: Notify::new(),
+            refreshes: RefreshQueue::default(),
             active_provider: Default::default(),
             billing_ops: Default::default(),
         }
@@ -199,11 +195,40 @@ async fn publish(app: &AppHandle, state: &AppState, fresh: SnapshotUpdate) {
     let _ = app.emit("usage-updated", cache.clone());
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Higher scopes include all the work of lower scopes when a batch starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Refresh {
-    Full,
-    Panel,
     CatchUp,
+    Panel,
+    Full,
+}
+
+#[derive(Default)]
+struct RefreshQueue {
+    pending: std::sync::Mutex<Option<Refresh>>,
+    wake: Notify,
+}
+
+impl RefreshQueue {
+    fn request(&self, scope: Refresh) {
+        let mut pending = self.pending.lock().unwrap();
+        *pending = (*pending).max(Some(scope));
+        self.wake.notify_one();
+    }
+
+    fn take(&self, full_due: bool) -> Option<Refresh> {
+        let pending = self.pending.lock().unwrap().take();
+        if full_due { Some(Refresh::Full) } else { pending }
+    }
+
+    fn full_ready(&self) {
+        // The upcoming publication satisfies panel opens and tab changes during the fetch.
+        // Keep new full requests: account or billing settings may have changed mid-flight.
+        let mut pending = self.pending.lock().unwrap();
+        if *pending != Some(Refresh::Full) {
+            *pending = None;
+        }
+    }
 }
 
 fn is_hidden(s: &UsageSnapshot, cfg: &store::Config) -> bool {
@@ -301,6 +326,9 @@ async fn fetch_batch(state: &Shared, scope: Refresh) -> Option<Vec<UsageSnapshot
 
 async fn refresh_usage(app: &AppHandle, state: &Shared, scope: Refresh) {
     if let Some(snaps) = fetch_batch(state, scope).await {
+        if scope == Refresh::Full {
+            state.refreshes.full_ready();
+        }
         publish(app, state, SnapshotUpdate::All(snaps)).await;
     }
 }
@@ -349,7 +377,7 @@ async fn set_account_hidden(
     }
     resort(&app, &state).await;
     if !hidden {
-        state.catch_up.notify_one();
+        state.refreshes.request(Refresh::CatchUp);
     }
     Ok(())
 }
@@ -552,7 +580,7 @@ fn show_panel_on_main_thread(app: &AppHandle, allow_watchdog_retry: bool) {
         if created {
             *state.active_provider.lock().unwrap() = None;
         }
-        state.panel_opened.notify_one();
+        state.refreshes.request(Refresh::Panel);
     }
     #[cfg(target_os = "macos")]
     if allow_watchdog_retry {
@@ -642,13 +670,13 @@ async fn get_snapshots(state: State<'_, Shared>) -> Result<Vec<UsageSnapshot>, (
 
 #[tauri::command]
 fn refresh(state: State<'_, Shared>) {
-    state.wake.notify_one();
+    state.refreshes.request(Refresh::Full);
 }
 
 #[tauri::command]
 fn set_active_provider(state: State<'_, Shared>, provider: Option<String>) {
     *state.active_provider.lock().unwrap() = provider;
-    state.catch_up.notify_one();
+    state.refreshes.request(Refresh::CatchUp);
 }
 
 #[tauri::command]
@@ -665,7 +693,7 @@ async fn finish_login(
     let cred = state.provider(&provider)?.finish_login(&state.http, code).await?;
     store::set_secret(&provider, &cred.account_id, &cred.secret)?;
     add_account(&state, &provider, &cred.account_id).await;
-    state.wake.notify_one();
+    state.refreshes.request(Refresh::Full);
     Ok(())
 }
 
@@ -689,7 +717,7 @@ async fn logout(state: State<'_, Shared>, provider: String, account: String) -> 
         }
         st.save()?;
     }
-    state.wake.notify_one();
+    state.refreshes.request(Refresh::Full);
     match leftover {
         Some(e) => Err(format!("Signed out, but the token couldn't be removed from the system credential store: {e}")),
         None => Ok(()),
@@ -712,7 +740,7 @@ async fn set_billing_token(state: State<'_, Shared>, account: String, token: Str
         }
         store::set_secret(providers::copilot::BILLING_KEY, &account, token)?;
     }
-    state.wake.notify_one();
+    state.refreshes.request(Refresh::Full);
     Ok(())
 }
 
@@ -733,7 +761,7 @@ async fn set_tray_display(
         st.save()?;
     }
     sync_language(&app, &state).await;
-    state.catch_up.notify_one();
+    state.refreshes.request(Refresh::CatchUp);
     Ok(())
 }
 
@@ -766,7 +794,7 @@ async fn set_refresh_secs(state: State<'_, Shared>, secs: u64) -> Result<(), Str
     st.config.refresh_secs = secs.clamp(60, 3600);
     st.save()?;
     // Restart the sleep so the new interval applies right away.
-    state.wake.notify_one();
+    state.refreshes.request(Refresh::Full);
     Ok(())
 }
 
@@ -866,7 +894,7 @@ pub fn run() {
                 app.manage(TrayMenu { items: [open, refresh, quit] });
                 tray.menu(&menu).on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_panel(app),
-                    "refresh" => app.state::<Shared>().wake.notify_one(),
+                    "refresh" => app.state::<Shared>().refreshes.request(Refresh::Full),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -891,17 +919,13 @@ pub fn run() {
                 // Establish the credential baseline before any request can observe a CLI change.
                 for provider in &state.providers { provider.credentials_changed(); }
                 migrate_legacy(&state).await;
-                refresh_usage(&handle, &state, Refresh::Full).await;
-                let mut next_full = tokio::time::Instant::now()
-                    + Duration::from_secs(state.store.read().await.config.refresh_secs);
+                let mut next_full = tokio::time::Instant::now();
                 let mut credentials = tokio::time::interval(Duration::from_secs(2));
                 credentials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    let scope = tokio::select! {
-                        _ = tokio::time::sleep_until(next_full) => Refresh::Full,
-                        _ = state.wake.notified() => Refresh::Full,
-                        _ = state.panel_opened.notified() => Refresh::Panel,
-                        _ = state.catch_up.notified() => Refresh::CatchUp,
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next_full) => {}
+                        _ = state.refreshes.wake.notified() => {}
                         _ = credentials.tick() => {
                             for provider in &state.providers {
                                 if provider.credentials_changed() {
@@ -913,6 +937,10 @@ pub fn run() {
                             // Local changes must not restart other providers' refresh interval.
                             continue;
                         }
+                    }
+                    // A stored notification may already have been covered by a full refresh.
+                    let Some(scope) = state.refreshes.take(tokio::time::Instant::now() >= next_full) else {
+                        continue;
                     };
                     refresh_usage(&handle, &state, scope).await;
                     // Frequent opens must not indefinitely postpone updates to hidden accounts.
@@ -990,7 +1018,40 @@ mod tests {
     }
 
     fn test_store() -> Store {
-        Store::load(std::env::temp_dir().join(format!("usage-refresh-{}", std::process::id())))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Store::load(std::env::temp_dir().join(format!("usage-refresh-{}-{id}", std::process::id())))
+    }
+
+    #[test]
+    fn refresh_requests_merge_by_scope_and_scheduled_full_takes_precedence() {
+        let queue = RefreshQueue::default();
+        for (first, second, expected) in [
+            (Refresh::CatchUp, Refresh::Panel, Refresh::Panel),
+            (Refresh::Panel, Refresh::Full, Refresh::Full),
+            (Refresh::Full, Refresh::Panel, Refresh::Full),
+        ] {
+            queue.request(first);
+            queue.request(second);
+            assert_eq!(queue.take(false), Some(expected));
+            assert_eq!(queue.take(false), None);
+        }
+        queue.request(Refresh::Panel);
+        assert_eq!(queue.take(true), Some(Refresh::Full));
+        assert_eq!(queue.take(false), None);
+    }
+
+    #[test]
+    fn full_refresh_covers_mid_fetch_opens_but_keeps_new_full_requests() {
+        let queue = RefreshQueue::default();
+        queue.request(Refresh::Panel);
+        queue.request(Refresh::CatchUp);
+        queue.full_ready();
+        assert_eq!(queue.take(false), None);
+        queue.request(Refresh::Full);
+        queue.request(Refresh::Panel);
+        queue.full_ready();
+        assert_eq!(queue.take(false), Some(Refresh::Full));
     }
 
     #[tokio::test]

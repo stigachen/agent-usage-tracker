@@ -9,7 +9,7 @@
   import Settings from "$lib/Settings.svelte";
   import type { UsageSnapshot } from "$lib/types";
   import { language, refreshLanguage, t } from "$lib/language";
-  import { hasGrokProblem } from "$lib/usage-status";
+  import { checkedAt, hasGrokProblem } from "$lib/usage-status";
 
   const MAX_HEIGHT = 600;
   let maxHeight = $state(MAX_HEIGHT);
@@ -44,18 +44,17 @@
   let overviewSnaps = $derived(connected.flat().filter((s) => hasStatus(s) && !s.hidden));
   // Unconnected providers have no tab but can still be opened to sign in.
   let activeGroup = $derived(groups.find((g) => g[0].providerId === tab));
+  let activeProvider = $derived(activeGroup?.[0]?.providerId ?? null);
   let deferred = $derived((activeGroup ?? overviewSnaps).filter((s) => s.deferred));
 
   $effect(() => {
-    invoke("set_active_provider", { provider: tab === "overview" ? null : tab })
+    invoke("set_active_provider", { provider: activeProvider })
       .catch((error) => console.error("Could not update active provider", error));
   });
 
   // Ticks once a minute so relative times stay fresh while the panel is open.
   let now = $state(Date.now());
-  let updated = $derived(deferred.length
-    ? Math.min(...deferred.map((s) => Date.parse(s.fetchedAt) || 0))
-    : Math.max(0, ...snaps.map((s) => Date.parse(s.fetchedAt) || 0)));
+  let updated = $derived(checkedAt(snaps, deferred));
   let updatedText = $derived.by(() => {
     if (!updated) return "";
     const m = Math.floor((now - updated) / 60_000);
