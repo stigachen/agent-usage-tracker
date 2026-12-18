@@ -108,3 +108,28 @@ test("other providers preserve quota rendering and existing session-expired guid
   assert.match(visible, /codex login/);
   assert.doesNotMatch(visible, /Previous|77\s*%/);
 });
+
+test("Antigravity renders lowest remaining pool in Overview and all model buckets in ProviderCard", () => {
+  const antigravity = snapshot({
+    providerId: "antigravity",
+    providerName: "Antigravity",
+    plan: null,
+    windows: [
+      { label: "Gemini 5-hour limit", used: 28, limit: 100, resetsAt: "2026-10-05T04:55:33Z" },
+      { label: "Gemini weekly limit", used: 53.15, limit: 100, resetsAt: "2026-10-09T11:11:17Z" },
+      { label: "Claude & GPT 5-hour limit", used: 0, limit: 100, resetsAt: null },
+      { label: "Claude & GPT weekly limit", used: 0, limit: 100, resetsAt: null },
+    ],
+  });
+  const overviewZh = text(markup(Overview, antigravity, "zh-CN"));
+  assert.match(overviewZh, /Antigravity/);
+  assert.match(overviewZh, /46\s*%/);
+  assert.match(overviewZh, /Gemini 每周额度/);
+
+  const cardZh = text(markup(ProviderCard, antigravity, "zh-CN"));
+  assert.match(cardZh, /46\s*%/);
+  assert.match(cardZh, /Gemini 每周额度剩余/);
+  assert.match(cardZh, /Gemini 5 小时额度/);
+  assert.match(cardZh, /Claude 与 GPT 5 小时额度/);
+  assert.match(cardZh, /Claude 与 GPT 每周额度/);
+});

@@ -1,6 +1,6 @@
 # Agent Usage Tracker
 
-macOS 菜单栏和 Windows 托盘应用，用于查看各家 coding agent 的用量余额（Copilot、Claude Code、Codex、Grok 等）。
+macOS 菜单栏和 Windows 托盘应用，用于查看各家 coding agent 的用量余额（Copilot、Codex、Grok、Antigravity、Claude Code 等）。
 
 技术栈：Tauri 2 + Svelte 5 + Rust
 
@@ -22,6 +22,7 @@ macOS 菜单栏和 Windows 托盘应用，用于查看各家 coding agent 的用
 | GitHub Copilot | 可用 |
 | Codex | 可用（凭据来自 Codex CLI） |
 | Grok | 可用 |
+| Antigravity | 可用（通过官方 `agy` CLI 查询） |
 | Claude Code | ⚠️ 未经实机测试（凭据来自 Claude Code，用量接口未公开，可能随时变化） |
 
 ### Copilot 按模型用量（可选）
@@ -56,6 +57,15 @@ Grok 卡片区分登录过期、登录信息读取失败、网络失败等情况
 保留，显示为**历史用量**并标注上次成功更新时间；历史数值不会参与菜单栏 / 托盘的剩余额度计算，
 包括固定选择 Grok 账号的情况。历史数据仅存于内存，退出应用后清除；账号、计费主体、凭据目录切换，
 或无法确认当前账号时也会清除。恢复后重新显示实时用量。
+
+### Antigravity CLI（`agy`）
+
+Antigravity 用量通过官方 `agy` CLI（需 v1.5.22+）读取登录态和额度（`agy login --status` 与 `agy usage --json`），
+包含 Gemini 模型组与 Claude / GPT 模型组的 5 小时及每周额度。应用只调用 CLI 查询，不直接读取或修改钥匙串凭据。
+
+默认按环境变量 `PATH` 及官方安装路径自动查找 `agy`（macOS 如 `~/.local/bin/agy`，Windows 如 `%LOCALAPPDATA%\agy\bin\agy.exe`）；
+若安装在自定义位置，可通过对 **Agent Usage 进程**可见的 `AGY_BIN` 环境变量指定可执行文件的完整路径（指定路径不存在时不会回退到默认位置）。
+使用 Gemini API key 登录时无套餐额度窗口，卡片会提示该状态。
 
 ## 开发
 
@@ -95,13 +105,14 @@ pnpm tauri build --target x86_64-pc-windows-msvc --no-bundle
 - Windows 的剩余额度显示在托盘悬停提示中，可在 Settings → System tray 选择账号。
 - 关闭面板后继续驻留托盘；再次启动会打开已有实例。
 - Copilot 在应用内登录，token 存入 Windows Credential Manager。
-- Codex、Claude Code、Grok 读取当前 Windows 用户的 CLI 凭据文件：
+- Codex、Claude Code、Grok、Antigravity 使用当前 Windows 用户的本地 CLI 登录态：
 
   | Provider | 默认读取路径 | 可覆盖的环境变量 |
   |---|---|---|
   | Codex | `%USERPROFILE%\.codex\auth.json` | `CODEX_HOME` |
   | Claude Code | `%USERPROFILE%\.claude\.credentials.json` | `CLAUDE_CONFIG_DIR` |
   | Grok | `%USERPROFILE%\.grok\auth.json` | `GROK_HOME` |
+  | Antigravity | `%LOCALAPPDATA%\agy\bin\agy.exe`（或 `PATH`） | `AGY_BIN` |
 
 仅在 WSL 中登录的凭据不会自动发现。环境变量须对运行应用的 Windows 进程可见。
 应用配置位于 `%APPDATA%\com.stigachen.agentusage\config.json`。

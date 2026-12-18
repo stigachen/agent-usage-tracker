@@ -25,6 +25,11 @@
       <path d="M12 4v16" transform="rotate({a} 12 12)" />
     {/each}
   </svg>
+{:else if id === "antigravity"}
+  <!-- Simplified four-point Gemini/Antigravity sparkle. -->
+  <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 3C12 8.4 15.6 12 21 12C15.6 12 12 15.6 12 21C12 15.6 8.4 12 3 12C8.4 12 12 8.4 12 3Z" />
+  </svg>
 {:else if id === "overview"}
   <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
     <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.8" />

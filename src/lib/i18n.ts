@@ -116,11 +116,26 @@ export const zhCN = {
   "Usage limit": "用量额度",
   "Weekly Opus limit": "Opus 每周额度",
   "Weekly Sonnet limit": "Sonnet 每周额度",
+  "Gemini 5-hour limit": "Gemini 5 小时额度",
+  "Gemini weekly limit": "Gemini 每周额度",
+  "Claude & GPT 5-hour limit": "Claude 与 GPT 5 小时额度",
+  "Claude & GPT weekly limit": "Claude 与 GPT 每周额度",
   "{hours}-hour limit": "{hours} 小时额度",
   "{days}-day limit": "{days} 天额度",
+  "{group} {hours}-hour limit": "{group} {hours} 小时额度",
+  "{group} {days}-day limit": "{group} {days} 天额度",
+  "{group} weekly limit": "{group} 每周额度",
+  "{group} daily limit": "{group} 每日额度",
+  "{group} monthly limit": "{group} 每月额度",
   "Other": "其他",
+  "Run `agy login` in a terminal, then refresh.": "在终端中运行 `agy login`，然后刷新。",
   "Run `claude` and sign in with /login, then refresh.": "运行 `claude`，使用 /login 登录，然后刷新。",
   "Run `codex login` in a terminal, then refresh.": "在终端中运行 `codex login`，然后刷新。",
+  "Antigravity quota isn't available when signed in with an API key.": "使用 API 密钥登录时无法查看 Antigravity 套餐额度。",
+  "Antigravity didn't report usage for this account.": "Antigravity 未提供此账号的用量数据。",
+  "Couldn't find Antigravity CLI at AGY_BIN. Check the path and permissions.": "未在 AGY_BIN 指定路径找到 Antigravity CLI，请检查路径与权限。",
+  "Antigravity CLI timed out while loading usage.": "Antigravity CLI 查询用量超时。",
+  "Couldn't start Antigravity CLI: {detail}": "无法启动 Antigravity CLI：{detail}",
   "Grok CLI credentials were not found. Run `grok login`. Usage updates automatically.": "未找到 Grok CLI 凭据。请运行 `grok login`，用量会自动更新。",
   "Couldn't read Grok CLI credentials. Check the file permissions and GROK_HOME.": "无法读取 Grok CLI 凭据。请检查文件权限和 GROK_HOME。",
   "Grok CLI credentials are incomplete or invalid. Run `grok login`. Usage updates automatically.": "Grok CLI 凭据不完整或无效。请运行 `grok login`，用量会自动更新。",
@@ -169,6 +184,16 @@ export function providerText(locale: Locale, text: string): string {
   if (match) return translate(locale, "{hours}-hour limit", { hours: match[1] });
   match = /^(\d+)-day limit$/.exec(text);
   if (match) return translate(locale, "{days}-day limit", { days: match[1] });
+  match = /^(.+) (\d+)-hour limit$/.exec(text);
+  if (match) return translate(locale, "{group} {hours}-hour limit", { group: match[1], hours: match[2] });
+  match = /^(.+) (\d+)-day limit$/.exec(text);
+  if (match) return translate(locale, "{group} {days}-day limit", { group: match[1], days: match[2] });
+  match = /^(.+) weekly limit$/.exec(text);
+  if (match) return translate(locale, "{group} weekly limit", { group: match[1] });
+  match = /^(.+) daily limit$/.exec(text);
+  if (match) return translate(locale, "{group} daily limit", { group: match[1] });
+  match = /^(.+) monthly limit$/.exec(text);
+  if (match) return translate(locale, "{group} monthly limit", { group: match[1] });
   match = /^Billing request failed \(HTTP (\d+)\)$/.exec(text);
   if (match) return translate(locale, "Billing request failed (HTTP {status})", { status: match[1] });
   match = /^This token belongs to @(.+), not @(.+)$/.exec(text);
@@ -176,6 +201,7 @@ export function providerText(locale: Locale, text: string): string {
   for (const message of [
     "Bad response: {detail}",
     "Bad billing response: {detail}",
+    "Couldn't start Antigravity CLI: {detail}",
     "Couldn't read the token from the system credential store: {detail}",
     "Signed out, but the token couldn't be removed from the system credential store: {detail}",
   ] as const) {
