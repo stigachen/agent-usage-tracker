@@ -497,7 +497,7 @@ impl Antigravity {
         snap
     }
 
-    async fn fetch_with_binary(&self, bin: &Path, fallback_account: Option<&str>) -> Option<UsageSnapshot> {
+    async fn fetch_with_binary(&self, bin: &Path, fallback_account: Option<&str>, cached: &[UsageSnapshot]) -> Option<UsageSnapshot> {
         let status_out = match run_cli(bin, &["login", "--status"], Duration::from_secs(5)).await {
             Ok(out) => out,
             Err(CliError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -541,6 +541,11 @@ impl Antigravity {
         if api_key {
             snap.note = Some(API_KEY_NOTE.into());
             return Some(snap);
+        }
+        if let Some(previous) = super::cached_account(cached, &account) {
+            if previous.note.as_deref() != Some(API_KEY_NOTE) {
+                return Some(previous);
+            }
         }
 
         let usage_out = match run_cli(bin, &["usage", "--json"], Duration::from_secs(15)).await {
@@ -602,9 +607,9 @@ impl Provider for Antigravity {
         Some(LOGIN_HINT)
     }
 
-    async fn fetch_discovered(&self, _http: &reqwest::Client) -> Option<Vec<UsageSnapshot>> {
+    async fn fetch_discovered(&self, _http: &reqwest::Client, cached: &[UsageSnapshot]) -> Option<Vec<UsageSnapshot>> {
         match resolve_cli_path() {
-            CliPath::Found(bin) => self.fetch_with_binary(&bin, None).await.map(|s| vec![s]),
+            CliPath::Found(bin) => self.fetch_with_binary(&bin, None, cached).await.map(|s| vec![s]),
             CliPath::NotInstalled => None,
             CliPath::InvalidCustom => Some(vec![self.invalid_custom_bin_snapshot()]),
         }
@@ -613,7 +618,7 @@ impl Provider for Antigravity {
     async fn fetch(&self, _http: &reqwest::Client, account_id: &str, _secret: &str) -> UsageSnapshot {
         let fallback = (!account_id.is_empty()).then_some(account_id);
         match resolve_cli_path() {
-            CliPath::Found(bin) => self.fetch_with_binary(&bin, fallback).await.unwrap_or_else(|| {
+            CliPath::Found(bin) => self.fetch_with_binary(&bin, fallback, &[]).await.unwrap_or_else(|| {
                 let mut snap = UsageSnapshot::empty(self, fallback);
                 snap.managed = true;
                 snap.needs_auth = true;

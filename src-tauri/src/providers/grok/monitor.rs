@@ -35,6 +35,10 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    pub fn is_current(&self, stamp: &Stamp) -> bool {
+        !self.retry_pending && self.applied.as_ref() == Some(stamp)
+    }
+
     /// Use the credentials actually read by a request as its baseline. In particular, a transient
     /// read failure must be observable even if the original file returns before the next poll.
     pub fn attempted(&mut self, stamp: Stamp) {
@@ -59,7 +63,7 @@ impl Monitor {
             self.observed = Some(stamp);
             return false;
         }
-        if self.applied.as_ref() == Some(&stamp) && !self.retry_pending {
+        if self.is_current(&stamp) {
             return false;
         }
         self.applied = Some(stamp);

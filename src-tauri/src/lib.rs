@@ -96,6 +96,9 @@ struct AppState {
     snapshots: RwLock<Vec<UsageSnapshot>>,
     store: RwLock<Store>,
     wake: Notify,
+    panel_opened: Notify,
+    catch_up: Notify,
+    active_provider: std::sync::Mutex<Option<String>>,
     /// Bumped on every billing token change per account, so a slow save can't undo a later remove.
     billing_ops: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
@@ -103,6 +106,23 @@ struct AppState {
 type Shared = Arc<AppState>;
 
 impl AppState {
+    fn new(store: Store, providers: Vec<Box<dyn Provider>>) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("http client"),
+            providers,
+            snapshots: RwLock::new(vec![]),
+            store: RwLock::new(store),
+            wake: Notify::new(),
+            panel_opened: Notify::new(),
+            catch_up: Notify::new(),
+            active_provider: Default::default(),
+            billing_ops: Default::default(),
+        }
+    }
+
     fn bump_billing_op(&self, account: &str) -> u64 {
         let mut ops = self.billing_ops.lock().unwrap();
         let v = ops.entry(account.to_string()).or_default();
@@ -173,48 +193,116 @@ async fn publish(app: &AppHandle, state: &AppState, fresh: SnapshotUpdate) {
     fresh.apply(&mut cache);
     sort_snapshots(&mut cache, state, cfg);
     for s in cache.iter_mut() {
-        s.hidden = s.account_id.as_ref().is_some_and(|id| {
-            cfg.hidden.iter().any(|h| h.provider == s.provider_id && &h.id == id)
-        });
+        s.hidden = is_hidden(s, cfg);
     }
     update_tray(app, &cache, &cfg.tray_display, cfg.language.settings().locale);
     let _ = app.emit("usage-updated", cache.clone());
 }
 
-async fn refresh_all(app: &AppHandle, state: &AppState) {
-    let accounts = state.store.read().await.config.accounts.clone();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Full,
+    Panel,
+    CatchUp,
+}
+
+fn is_hidden(s: &UsageSnapshot, cfg: &store::Config) -> bool {
+    cfg.hidden.iter().any(|a| a.provider == s.provider_id && Some(&a.id) == s.account_id.as_ref())
+}
+
+fn can_defer(s: &UsageSnapshot, cfg: &store::Config, active: Option<&str>) -> bool {
+    active != Some(s.provider_id.as_str())
+        && is_hidden(s, cfg)
+        && !matches!(&cfg.tray_display, TrayDisplay::Pinned { provider, account }
+            if provider == &s.provider_id && Some(account) == s.account_id.as_ref())
+}
+
+async fn fetch_provider(
+    p: &dyn Provider,
+    http: &reqwest::Client,
+    accounts: &[AccountRef],
+    cached: &[UsageSnapshot],
+) -> Vec<UsageSnapshot> {
+    if let Some(discovered) = p.fetch_discovered(http, cached).await {
+        return discovered;
+    }
     let mut snaps = Vec::new();
-    // Fetches sequentially; fine for a handful of accounts and avoids the `futures` crate.
-    for p in &state.providers {
-        if let Some(discovered) = p.fetch_discovered(&state.http).await {
-            snaps.extend(discovered);
+    for a in accounts {
+        if let Some(previous) = providers::cached_account(cached, &a.id) {
+            snaps.push(previous);
             continue;
         }
-        let mine: Vec<_> = accounts.iter().filter(|a| a.provider == p.id()).collect();
-        if mine.is_empty() {
-            let mut s = UsageSnapshot::empty(p.as_ref(), None);
-            s.needs_auth = true;
-            snaps.push(s);
-        }
-        for a in mine {
-            let snap = match store::read_secret(&a.provider, &a.id) {
-                Ok(Some(secret)) => p.fetch(&state.http, &a.id, &secret).await,
-                other => {
-                    let mut s = UsageSnapshot::empty(p.as_ref(), Some(&a.id));
-                    match other {
-                        Err(e) => s.error = Some(format!("Couldn't read the token from the system credential store: {e}")),
-                        _ => s.needs_auth = true,
-                    }
-                    // Keep the billing token manageable even when the main token is unusable.
-                    s.billing_configured =
-                        a.provider == "copilot" && store::get_secret(providers::copilot::BILLING_KEY, &a.id).is_some();
-                    s
+        let snap = match store::read_secret(&a.provider, &a.id) {
+            Ok(Some(secret)) => p.fetch(http, &a.id, &secret).await,
+            other => {
+                let mut s = UsageSnapshot::empty(p, Some(&a.id));
+                match other {
+                    Err(e) => s.error = Some(format!("Couldn't read the token from the system credential store: {e}")),
+                    _ => s.needs_auth = true,
                 }
-            };
-            snaps.push(snap);
-        }
+                // Keep the billing token manageable even when the main token is unusable.
+                s.billing_configured =
+                    a.provider == "copilot" && store::get_secret(providers::copilot::BILLING_KEY, &a.id).is_some();
+                s
+            }
+        };
+        snaps.push(snap);
     }
-    publish(app, state, SnapshotUpdate::All(snaps)).await;
+    if snaps.is_empty() {
+        let mut s = UsageSnapshot::empty(p, None);
+        s.needs_auth = true;
+        snaps.push(s);
+    }
+    snaps
+}
+
+async fn fetch_batch(state: &Shared, scope: Refresh) -> Option<Vec<UsageSnapshot>> {
+    let cfg = state.store.read().await.config.clone();
+    let active = state.active_provider.lock().unwrap().clone();
+    let previous = state.snapshots.read().await;
+    let needs_catch_up = |s: &UsageSnapshot| s.deferred && !can_defer(s, &cfg, active.as_deref());
+    if scope == Refresh::CatchUp && !previous.iter().any(needs_catch_up) {
+        return None;
+    }
+
+    // One task per provider, still sequential within an account list. publish restores user order.
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut snaps = Vec::new();
+    for (index, provider) in state.providers.iter().enumerate() {
+        let group = previous.iter().filter(|s| s.provider_id == provider.id());
+        if scope == Refresh::CatchUp && !group.clone().any(needs_catch_up) {
+            snaps.extend(group.cloned());
+            continue;
+        }
+        let cached: Vec<_> = match scope {
+            Refresh::Full => vec![],
+            Refresh::Panel => group
+                .filter(|s| can_defer(s, &cfg, active.as_deref()))
+                .cloned()
+                .map(|mut s| {
+                    s.deferred = true;
+                    s
+                })
+                .collect(),
+            Refresh::CatchUp => group.filter(|s| !needs_catch_up(s)).cloned().collect(),
+        };
+        let state = state.clone();
+        let accounts: Vec<_> = cfg.accounts.iter().filter(|a| a.provider == provider.id()).cloned().collect();
+        tasks.spawn(async move {
+            fetch_provider(state.providers[index].as_ref(), &state.http, &accounts, &cached).await
+        });
+    }
+    drop(previous);
+    for group in tasks.join_all().await {
+        snaps.extend(group);
+    }
+    Some(snaps)
+}
+
+async fn refresh_usage(app: &AppHandle, state: &Shared, scope: Refresh) {
+    if let Some(snaps) = fetch_batch(state, scope).await {
+        publish(app, state, SnapshotUpdate::All(snaps)).await;
+    }
 }
 
 /// Re-applies order and visibility to the cached snapshots, without refetching.
@@ -260,6 +348,9 @@ async fn set_account_hidden(
         st.save()?;
     }
     resort(&app, &state).await;
+    if !hidden {
+        state.catch_up.notify_one();
+    }
     Ok(())
 }
 
@@ -458,7 +549,10 @@ fn show_panel_on_main_thread(app: &AppHandle, allow_watchdog_retry: bool) {
     let _ = win.set_focus();
     let _ = app.emit("panel-shown", seq);
     if let Some(state) = app.try_state::<Shared>() {
-        state.wake.notify_one();
+        if created {
+            *state.active_provider.lock().unwrap() = None;
+        }
+        state.panel_opened.notify_one();
     }
     #[cfg(target_os = "macos")]
     if allow_watchdog_retry {
@@ -552,6 +646,12 @@ fn refresh(state: State<'_, Shared>) {
 }
 
 #[tauri::command]
+fn set_active_provider(state: State<'_, Shared>, provider: Option<String>) {
+    *state.active_provider.lock().unwrap() = provider;
+    state.catch_up.notify_one();
+}
+
+#[tauri::command]
 async fn start_login(state: State<'_, Shared>, provider: String) -> Result<DeviceCode, String> {
     state.provider(&provider)?.start_login(&state.http).await
 }
@@ -633,6 +733,7 @@ async fn set_tray_display(
         st.save()?;
     }
     sync_language(&app, &state).await;
+    state.catch_up.notify_one();
     Ok(())
 }
 
@@ -695,18 +796,6 @@ fn quit(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let make_state = |dir: std::path::PathBuf| -> Shared { Arc::new(AppState {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("http client"),
-        providers: providers::registry(),
-        snapshots: RwLock::new(vec![]),
-        store: RwLock::new(Store::load(dir)),
-        wake: Notify::new(),
-        billing_ops: Default::default(),
-    }) };
-
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
@@ -728,6 +817,7 @@ pub fn run() {
             ack_panel_shown,
             get_snapshots,
             refresh,
+            set_active_provider,
             start_login,
             finish_login,
             logout,
@@ -746,7 +836,8 @@ pub fn run() {
             quit
         ])
         .setup(move |app| {
-            let state = make_state(app.path().app_config_dir()?);
+            let store = Store::load(app.path().app_config_dir()?);
+            let state = Arc::new(AppState::new(store, providers::registry()));
             app.manage(state.clone());
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -800,19 +891,21 @@ pub fn run() {
                 // Establish the credential baseline before any request can observe a CLI change.
                 for provider in &state.providers { provider.credentials_changed(); }
                 migrate_legacy(&state).await;
-                refresh_all(&handle, &state).await;
+                refresh_usage(&handle, &state, Refresh::Full).await;
                 let mut next_full = tokio::time::Instant::now()
                     + Duration::from_secs(state.store.read().await.config.refresh_secs);
                 let mut credentials = tokio::time::interval(Duration::from_secs(2));
                 credentials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(next_full) => {}
-                        _ = state.wake.notified() => {}
+                    let scope = tokio::select! {
+                        _ = tokio::time::sleep_until(next_full) => Refresh::Full,
+                        _ = state.wake.notified() => Refresh::Full,
+                        _ = state.panel_opened.notified() => Refresh::Panel,
+                        _ = state.catch_up.notified() => Refresh::CatchUp,
                         _ = credentials.tick() => {
                             for provider in &state.providers {
                                 if provider.credentials_changed() {
-                                    if let Some(snaps) = provider.fetch_discovered(&state.http).await {
+                                    if let Some(snaps) = provider.fetch_discovered(&state.http, &[]).await {
                                         publish(&handle, &state, SnapshotUpdate::Provider(provider.id(), snaps)).await;
                                     }
                                 }
@@ -820,10 +913,13 @@ pub fn run() {
                             // Local changes must not restart other providers' refresh interval.
                             continue;
                         }
+                    };
+                    refresh_usage(&handle, &state, scope).await;
+                    // Frequent opens must not indefinitely postpone updates to hidden accounts.
+                    if scope == Refresh::Full {
+                        next_full = tokio::time::Instant::now()
+                            + Duration::from_secs(state.store.read().await.config.refresh_secs);
                     }
-                    refresh_all(&handle, &state).await;
-                    next_full = tokio::time::Instant::now()
-                        + Duration::from_secs(state.store.read().await.config.refresh_secs);
                 }
             });
             Ok(())
@@ -866,7 +962,114 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use providers::UsageWindow;
+    use providers::{Credential, UsageWindow};
+
+    struct TestProvider {
+        id: &'static str,
+        accounts: &'static [&'static str],
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TestProvider {
+        fn id(&self) -> &'static str { self.id }
+        fn name(&self) -> &'static str { self.id }
+        fn discover(&self) -> Vec<Credential> {
+            self.accounts.iter().map(|id| Credential { account_id: (*id).into(), secret: String::new() }).collect()
+        }
+        async fn fetch(&self, _: &reqwest::Client, id: &str, _: &str) -> UsageSnapshot {
+            self.calls.lock().unwrap().push(id.into());
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            UsageSnapshot::empty(self, Some(id))
+        }
+        async fn start_login(&self, _: &reqwest::Client) -> Result<DeviceCode, String> { unreachable!() }
+        async fn finish_login(&self, _: &reqwest::Client, _: DeviceCode) -> Result<Credential, String> { unreachable!() }
+    }
+
+    fn test_store() -> Store {
+        Store::load(std::env::temp_dir().join(format!("usage-refresh-{}", std::process::id())))
+    }
+
+    #[tokio::test]
+    async fn panel_reuses_only_hidden_accounts_and_details_catch_up_once() {
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let provider = TestProvider {
+            id: "copilot",
+            accounts: &["visible", "hidden", "pinned", "new"],
+            calls: calls.clone(),
+            barrier: None,
+        };
+        let mut store = test_store();
+        store.config.hidden = ["hidden", "pinned", "old", "new"].map(|id| AccountRef {
+            provider: "copilot".into(), id: id.into(),
+        }).into();
+        store.config.tray_display = TrayDisplay::Pinned { provider: "copilot".into(), account: "pinned".into() };
+        let state = Arc::new(AppState::new(store, vec![Box::new(provider)]));
+        *state.snapshots.write().await = vec![snapshot("hidden", 25.0), snapshot("pinned", 30.0), snapshot("old", 50.0)];
+        let panel = fetch_batch(&state, Refresh::Panel).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["visible", "pinned", "new"]);
+        assert_eq!(panel.len(), 4);
+        assert!(panel[1].deferred);
+        assert_eq!(panel[1].windows[0].used, 25.0);
+        assert!(!panel.iter().any(|s| s.account_id.as_deref() == Some("old")));
+        *state.snapshots.write().await = panel;
+        assert!(fetch_batch(&state, Refresh::CatchUp).await.is_none());
+
+        calls.lock().unwrap().clear();
+        *state.active_provider.lock().unwrap() = Some("copilot".into());
+        let detail = fetch_batch(&state, Refresh::CatchUp).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["hidden"]);
+        assert!(detail.iter().all(|s| !s.deferred));
+        *state.snapshots.write().await = detail;
+        assert!(fetch_batch(&state, Refresh::CatchUp).await.is_none());
+
+        for scope in [Refresh::Panel, Refresh::Full] {
+            if scope == Refresh::Full {
+                *state.active_provider.lock().unwrap() = None;
+            }
+            calls.lock().unwrap().clear();
+            fetch_batch(&state, scope).await.unwrap();
+            assert_eq!(*calls.lock().unwrap(), ["visible", "hidden", "pinned", "new"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unhiding_or_pinning_catches_up_only_the_requested_account() {
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let provider = TestProvider {
+            id: "copilot", accounts: &["a", "b"], calls: calls.clone(), barrier: None,
+        };
+        let mut store = test_store();
+        store.config.hidden.push(AccountRef { provider: "copilot".into(), id: "b".into() });
+        let state = Arc::new(AppState::new(store, vec![Box::new(provider)]));
+        let mut deferred = vec![snapshot("a", 10.0), snapshot("b", 30.0)];
+        for s in &mut deferred { s.deferred = true; }
+        *state.snapshots.write().await = deferred;
+        let updated = fetch_batch(&state, Refresh::CatchUp).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["a"]);
+        *state.snapshots.write().await = updated;
+        state.store.write().await.config.tray_display = TrayDisplay::Pinned {
+            provider: "copilot".into(), account: "b".into(),
+        };
+        fetch_batch(&state, Refresh::CatchUp).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn providers_overlap_and_keep_independent_accounts() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let providers = ["first", "second"].map(|id| Box::new(TestProvider {
+            id, accounts: &["same-id"], calls: Default::default(), barrier: Some(barrier.clone()),
+        }) as Box<dyn Provider>);
+        let state = Arc::new(AppState::new(test_store(), providers.into()));
+        let mut snaps = tokio::time::timeout(Duration::from_secs(2), fetch_batch(&state, Refresh::Panel))
+            .await.expect("both providers must reach the barrier concurrently").unwrap();
+        sort_snapshots(&mut snaps, &state, &state.store.read().await.config);
+        assert_eq!(snaps.iter().map(|s| s.provider_id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    }
 
     #[test]
     fn tray_overflow_panel_stays_above_bottom_taskbar() {

@@ -82,6 +82,8 @@ pub struct UsageSnapshot {
     pub billing_configured: bool,
     /// The user hid this account from the overview.
     pub hidden: bool,
+    /// Reused on panel open; refresh once the account becomes visible.
+    pub deferred: bool,
     pub fetched_at: String,
 }
 
@@ -129,6 +131,7 @@ impl UsageSnapshot {
             billing: None,
             billing_configured: false,
             hidden: false,
+            deferred: false,
             fetched_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -180,15 +183,18 @@ pub trait Provider: Send + Sync {
         false
     }
     /// Fetch local accounts, or return None to use the app's stored accounts.
-    /// Providers may override this to capture CLI credentials once and report read failures.
-    async fn fetch_discovered(&self, http: &reqwest::Client) -> Option<Vec<UsageSnapshot>> {
+    /// Only reuse this provider's cached accounts after confirming the current CLI identity.
+    async fn fetch_discovered(&self, http: &reqwest::Client, cached: &[UsageSnapshot]) -> Option<Vec<UsageSnapshot>> {
         let credentials = self.discover();
         if credentials.is_empty() {
             return None;
         }
         let mut snapshots = Vec::with_capacity(credentials.len());
         for credential in credentials {
-            snapshots.push(self.fetch(http, &credential.account_id, &credential.secret).await);
+            snapshots.push(match cached_account(cached, &credential.account_id) {
+                Some(snapshot) => snapshot,
+                None => self.fetch(http, &credential.account_id, &credential.secret).await,
+            });
         }
         Some(snapshots)
     }
@@ -196,6 +202,10 @@ pub trait Provider: Send + Sync {
     async fn start_login(&self, http: &reqwest::Client) -> Result<DeviceCode, String>;
     /// Polls until the user authorizes.
     async fn finish_login(&self, http: &reqwest::Client, code: DeviceCode) -> Result<Credential, String>;
+}
+
+pub fn cached_account(cached: &[UsageSnapshot], id: &str) -> Option<UsageSnapshot> {
+    cached.iter().find(|s| s.account_id.as_deref() == Some(id)).cloned()
 }
 
 pub fn registry() -> Vec<Box<dyn Provider>> {
@@ -244,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn default_discovery_keeps_account_secret_pairing_order_and_fetch_errors() {
         let provider = ExistingProvider { has_local_accounts: true };
-        let snapshots = provider.fetch_discovered(&reqwest::Client::new()).await.unwrap();
+        let snapshots = provider.fetch_discovered(&reqwest::Client::new(), &[]).await.unwrap();
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].account_id.as_deref(), Some("first"));
         assert!(snapshots[0].error.is_none());
@@ -255,6 +265,6 @@ mod tests {
     #[tokio::test]
     async fn default_discovery_preserves_stored_account_fallback() {
         let provider = ExistingProvider { has_local_accounts: false };
-        assert!(provider.fetch_discovered(&reqwest::Client::new()).await.is_none());
+        assert!(provider.fetch_discovered(&reqwest::Client::new(), &[]).await.is_none());
     }
 }
