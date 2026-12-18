@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { grokStatus, hasGrokProblem } from "../src/lib/usage-status.ts";
+import { checkedAt, grokStatus, hasGrokProblem } from "../src/lib/usage-status.ts";
 import { lastSuccessText, translate } from "../src/lib/i18n.ts";
 
 const snapshot = (fields = {}) => ({
@@ -8,6 +8,16 @@ const snapshot = (fields = {}) => ({
   plan: null, windows: [], error: null, needsAuth: false, managed: true, loginHint: null,
   note: null, periodEndsAt: null, billing: null, billingConfigured: false, hidden: false,
   fetchedAt: "2026-10-05T00:10:00Z", ...fields,
+});
+
+test("checked time uses the oldest valid deferred timestamp or the latest available check", () => {
+  const invalid = snapshot({ fetchedAt: "invalid" });
+  const older = snapshot({ fetchedAt: "2026-10-05T00:01:00Z" });
+  const recent = snapshot();
+  const all = [invalid, older, recent];
+  assert.equal(checkedAt(all, [recent, invalid, older]), Date.parse(older.fetchedAt));
+  assert.equal(checkedAt(all, [invalid]), Date.parse(recent.fetchedAt));
+  assert.equal(checkedAt([invalid], []), 0);
 });
 
 test("Grok credential states remain distinct with English and Chinese labels", () => {

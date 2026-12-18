@@ -25,6 +25,7 @@ export interface UsageSnapshot {
   billing: Billing | null;
   billingConfigured: boolean;
   hidden: boolean;
+  deferred: boolean;
   fetchedAt: string;
 }
 

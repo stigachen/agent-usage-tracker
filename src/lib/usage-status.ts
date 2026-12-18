@@ -1,6 +1,12 @@
 import type { Message } from "./i18n";
 import type { UsageSnapshot } from "./types";
 
+export function checkedAt(snaps: UsageSnapshot[], deferred: UsageSnapshot[]): number {
+  const times = (items: UsageSnapshot[]) => items.map((s) => Date.parse(s.fetchedAt)).filter((t) => t > 0);
+  const pending = times(deferred);
+  return pending.length ? Math.min(...pending) : Math.max(0, ...times(snaps));
+}
+
 export function grokStatus(snapshot: UsageSnapshot): Message | null {
   if (snapshot.providerId !== "grok") return null;
   switch (snapshot.credentialIssue) {

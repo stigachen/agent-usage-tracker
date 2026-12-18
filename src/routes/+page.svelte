@@ -9,7 +9,7 @@
   import Settings from "$lib/Settings.svelte";
   import type { UsageSnapshot } from "$lib/types";
   import { language, refreshLanguage, t } from "$lib/language";
-  import { hasGrokProblem } from "$lib/usage-status";
+  import { checkedAt, hasGrokProblem } from "$lib/usage-status";
 
   const MAX_HEIGHT = 600;
   let maxHeight = $state(MAX_HEIGHT);
@@ -44,10 +44,17 @@
   let overviewSnaps = $derived(connected.flat().filter((s) => hasStatus(s) && !s.hidden));
   // Unconnected providers have no tab but can still be opened to sign in.
   let activeGroup = $derived(groups.find((g) => g[0].providerId === tab));
+  let activeProvider = $derived(activeGroup?.[0]?.providerId ?? null);
+  let deferred = $derived((activeGroup ?? overviewSnaps).filter((s) => s.deferred));
+
+  $effect(() => {
+    invoke("set_active_provider", { provider: activeProvider })
+      .catch((error) => console.error("Could not update active provider", error));
+  });
 
   // Ticks once a minute so relative times stay fresh while the panel is open.
   let now = $state(Date.now());
-  let updated = $derived(Math.max(0, ...snaps.map((s) => Date.parse(s.fetchedAt) || 0)));
+  let updated = $derived(checkedAt(snaps, deferred));
   let updatedText = $derived.by(() => {
     if (!updated) return "";
     const m = Math.floor((now - updated) / 60_000);
@@ -164,7 +171,7 @@
     <button class="icon" onclick={() => openSettings()} title={$t("Settings")} aria-label={$t("Settings")}>
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
     </button>
-    <button class="icon" class:spin={refreshing} onclick={refresh} title={$t("Refresh")} aria-label={$t("Refresh")}>
+    <button class="icon" class:spin={refreshing || deferred.length > 0} onclick={refresh} title={$t("Refresh")} aria-label={$t("Refresh")}>
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
     </button>
     </div>

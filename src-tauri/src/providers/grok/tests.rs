@@ -565,6 +565,8 @@ fn monitor_detects_expiry_without_a_file_change_and_ignores_unselected_records()
     let stamp = monitor::Stamp::read(Ok(fixture.0.clone()), expired_at);
     let mut monitor = fixture.1.monitor.lock().unwrap();
     assert!(!monitor.observe(stamp.clone()));
+    // A panel open during the debounce must not reuse pre-expiry usage.
+    assert!(!monitor.is_current(&stamp));
     assert!(monitor.observe(stamp.clone()));
     assert!(!monitor.observe(stamp));
 }

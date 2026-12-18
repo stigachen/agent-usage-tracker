@@ -288,7 +288,14 @@ impl Provider for Grok {
         self.monitor.lock().unwrap().observe(stamp)
     }
 
-    async fn fetch_discovered(&self, http: &reqwest::Client) -> Option<Vec<UsageSnapshot>> {
+    async fn fetch_discovered(&self, http: &reqwest::Client, cached: &[UsageSnapshot]) -> Option<Vec<UsageSnapshot>> {
+        // Email alone doesn't identify the billing principal or credential directory.
+        if let [previous] = cached {
+            let stamp = monitor::Stamp::read(auth::path(), chrono::Utc::now());
+            if self.monitor.lock().unwrap().is_current(&stamp) {
+                return Some(vec![previous.clone()]);
+            }
+        }
         // Return a managed placeholder on failure rather than losing the reason in discovery.
         Some(vec![self.fetch_local(http, None).await])
     }
